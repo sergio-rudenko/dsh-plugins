@@ -35,6 +35,17 @@ enable *Custom plugin indexes*) can install the same packages from
 https://sergio-rudenko.github.io/dsh-plugins/marketplace/index.json
 ```
 
+### `spawn pnpm ENOENT` on install
+
+The DSH Host runs `pnpm` itself for plugin operations, so `pnpm` must be on the Host
+process `PATH` (a `npx`-launched DSH does not provide it). Enable the Node shim and retry:
+
+```bash
+corepack enable pnpm
+```
+
+Restart `dsh web` if the Host was started before the shim existed.
+
 ## Development
 
 ```bash

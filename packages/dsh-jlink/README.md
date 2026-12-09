@@ -40,6 +40,17 @@ dsh plugin --profile web add @sa100/dsh-jlink@0.1.0
 A local path is installed as a link to the checkout, so the plugin moves with that
 directory. Use the npm or Git spec for a stable installation.
 
+### `spawn pnpm ENOENT` on install
+
+The DSH Host runs `pnpm` itself for plugin operations, so `pnpm` must be on the Host
+process `PATH` (a `npx`-launched DSH does not provide it). Enable the Node shim and retry:
+
+```bash
+corepack enable pnpm
+```
+
+Restart `dsh web` if the Host was started before the shim existed.
+
 ## Configuration
 
 The bundle row accepts profile-wide defaults; every tool call may override them.
