@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Инструменты J-Link",
+    "description": "Прошивка и захват RTT через локальный J-Link без запросов sandbox-эскалации.",
+    "detail": "docs/DETAIL.md"
+  }
+}

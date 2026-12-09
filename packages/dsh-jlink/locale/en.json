@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "J-Link tools",
+    "description": "Flash firmware and capture RTT through a local J-Link probe without sandbox approval prompts.",
+    "detail": "docs/DETAIL.md"
+  }
+}

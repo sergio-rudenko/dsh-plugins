@@ -1,0 +1,10 @@
+{
+  "name": "dsh-plugins",
+  "version": "1.0.0",
+  "private": true,
+  "description": "DeepSeek Harness plugin bundles, published as npm packages and a plugin market index.",
+  "license": "MIT",
+  "scripts": {
+    "publish:all": "pnpm -r publish --access public"
+  }
+}

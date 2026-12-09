@@ -1,0 +1,53 @@
+{
+  "name": "@sa100/dsh-jlink",
+  "version": "0.1.0",
+  "description": "DSH host tools to flash firmware and capture RTT through a SEGGER J-Link probe.",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "README.md",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg"
+  ],
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "jlink",
+    "segger",
+    "rtt",
+    "flash",
+    "embedded",
+    "swd"
+  ],
+  "homepage": "https://github.com/sergio-rudenko/dsh-plugins/tree/main/packages/dsh-jlink",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sergio-rudenko/dsh-plugins.git",
+    "directory": "packages/dsh-jlink"
+  },
+  "bugs": {
+    "url": "https://github.com/sergio-rudenko/dsh-plugins/issues"
+  },
+  "author": "sa100",
+  "license": "MIT",
+  "engines": {
+    "dsh": ">=0.2.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

@@ -1,0 +1,4 @@
+- insert:
+    - id: jlink-tools
+      name: '@sa100/dsh-jlink'
+      config: {}

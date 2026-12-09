@@ -1,0 +1,70 @@
+{
+  "format": 1,
+  "title": {
+    "en": "sa100 DSH plugins",
+    "ru": "Плагины DSH от sa100"
+  },
+  "description": {
+    "en": "Host bundles for hardware and repository work: J-Link flashing and RTT capture.",
+    "ru": "Host-бандлы для работы с железом и репозиториями: прошивка J-Link и захват RTT."
+  },
+  "metadata": {
+    "categories": {
+      "embedded": {
+        "title": {
+          "en": "Embedded",
+          "ru": "Встраиваемые системы"
+        }
+      },
+      "devtools": {
+        "title": {
+          "en": "Developer tools",
+          "ru": "Инструменты разработчика"
+        }
+      }
+    }
+  },
+  "plugins": [
+    {
+      "name": "@sa100/dsh-jlink",
+      "title": {
+        "en": "J-Link tools",
+        "ru": "Инструменты J-Link"
+      },
+      "description": {
+        "en": "Flash firmware and capture RTT through a SEGGER J-Link probe without sandbox approval prompts.",
+        "ru": "Прошивка и захват RTT через пробник SEGGER J-Link без запросов sandbox-эскалации."
+      },
+      "icon": "icons/dsh-jlink.svg",
+      "author": "sa100",
+      "homepage": "https://github.com/sergio-rudenko/dsh-plugins/tree/main/packages/dsh-jlink",
+      "repository": {
+        "url": "https://github.com/sergio-rudenko/dsh-plugins",
+        "directory": "packages/dsh-jlink"
+      },
+      "metadata": {
+        "category": "embedded",
+        "keywords": [
+          "jlink",
+          "segger",
+          "rtt",
+          "flash",
+          "embedded",
+          "swd"
+        ]
+      },
+      "versions": [
+        {
+          "version": "0.1.0",
+          "publishTimestamp": 1796850842,
+          "source": {
+            "type": "npm"
+          },
+          "engines": {
+            "dsh": ">=0.2.0"
+          }
+        }
+      ]
+    }
+  ]
+}
