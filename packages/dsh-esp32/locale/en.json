@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "ESP32 tools",
-    "description": "Read-only chip info with MAC redaction, bounded serial monitor, reset, and manifest-verified owner-gated flash for an ESP32 over an owner-configured serial device.",
+    "description": "Read-only chip info with MAC redaction and a bounded serial monitor for an ESP32 over an owner-configured serial device.",
     "detail": "docs/DETAIL.md"
   }
 }

@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { createReadStream } from 'node:fs'
-import { mkdtemp, open, readFile, realpath, rm, stat } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, realpath, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 
@@ -11,25 +11,23 @@ const DEFAULTS = {
   // Owner-configured allowed device paths. The model may only pick one of these.
   device: undefined,
   allowedDevices: [],
-  // Executables: absolute path or bare command name resolved via the Host PATH.
+  // Trusted executables: absolute path or bare command name resolved via Host PATH.
   esptool: 'esptool',
   python: 'python3',
+  flock: 'flock',
   // Serial monitor defaults.
   baud: 115200,
   monitorMaxBytes: 65536,
   // Bounded accumulation cap for any child-process output.
   maxOutputBytes: 65536,
-  // Flash is disabled until the owner flips this to true.
-  allowFlash: false,
-  // Canonical directories that may contain the owner-authored flash manifest
-  // and the artifacts it references. Must be owner-controlled (outside the
-  // agent workspace).
-  artifactRoots: [],
   // Optional --chip override (e.g. 'esp32p4'); unset for auto-detect.
   chip: undefined,
-  // Directory for cross-process lock files; default is the system temp dir.
+  // Directory for cross-process lock files (must be absolute); default is /tmp.
   lockDir: undefined,
 }
+
+// flock exits with this code when the lock is held elsewhere (via -E).
+const FLOCK_BUSY = 66
 
 const OUTPUT_SCHEMA = {
   type: 'object',
@@ -99,7 +97,7 @@ export function redact(text) {
     .replace(MAC_PATTERN, '<redacted>')
 }
 
-// ---- device resolution (allowlist + real path + serial-TTY type) ----
+// ---- device resolution (allowlist + canonical path + serial-TTY type) ----
 
 const SERIAL_TTY_NAME = /^tty(?:USB|ACM|S|AMA)[0-9]+$/
 
@@ -116,32 +114,35 @@ function configuredDevices(config) {
   return [...new Set(list)]
 }
 
-async function realDevicePath(device) {
+async function realDevicePath(device, deps) {
   if (typeof device !== 'string' || device === '') throw argError('device is empty')
   if (/[\r\n]/.test(device)) throw argError('device path must not contain newlines')
   if (!device.startsWith('/dev/')) throw argError('device must be an absolute path under /dev')
   let real
   try {
-    real = await realpath(device)
+    real = await deps.realpath(device)
   } catch {
     throw argError(`device not found or disconnected: ${device}`)
   }
+  if (!real.startsWith('/dev/')) throw argError(`device resolves outside /dev: ${real}`)
   let info
   try {
-    info = await stat(real)
+    info = await deps.stat(real)
   } catch {
     throw argError(`device cannot be stat'ed: ${device}`)
   }
-  if (!info.isCharacterDevice()) {
-    throw argError(`device is not a character device: ${device}`)
-  }
+  if (!info.isCharacterDevice()) throw argError(`device is not a character device: ${device}`)
   if (!isSerialTtyName(path.basename(real))) {
     throw argError(`device is not a serial TTY: ${device} (${real})`)
   }
   return real
 }
 
-export async function resolveDevice(args, config) {
+export async function resolveDevice(args, config, deps = {}) {
+  const realpathFn = deps.realpath ?? realpath
+  const statFn = deps.stat ?? stat
+  const io = { realpath: realpathFn, stat: statFn }
+
   const allowed = configuredDevices(config)
   if (allowed.length === 0) {
     throw argError('no device configured: the owner must set config.device or config.allowedDevices')
@@ -150,11 +151,11 @@ export async function resolveDevice(args, config) {
   if (chosen === '' || chosen === 'undefined') {
     throw argError('device not configured: the owner must set config.device')
   }
-  const real = await realDevicePath(chosen)
+  const real = await realDevicePath(chosen, io)
   const allowedReal = []
   for (const candidate of allowed) {
     try {
-      allowedReal.push(await realpath(candidate))
+      allowedReal.push(await realpathFn(candidate))
     } catch {
       allowedReal.push(candidate)
     }
@@ -165,68 +166,22 @@ export async function resolveDevice(args, config) {
   return real
 }
 
-// ---- cross-process device lock (OS level, keyed by canonical device path) ----
+// ---- cross-process lock (flock, kernel-released, no stale state) ----
 
-function lockPathFor(real, lockDir) {
+export function lockPathFor(real, lockDir) {
   const key = createHash('sha256').update(real).digest('hex').slice(0, 24)
   return path.join(lockDir, `dsh-esp32-${key}.lock`)
 }
 
-function isAlive(pid) {
-  try {
-    process.kill(pid, 0)
-    return true
-  } catch (error) {
-    return error.code === 'EPERM'
-  }
+export function flockWrapArgv(lockfile, commandArgv) {
+  return ['-F', '-n', '-x', '-E', String(FLOCK_BUSY), lockfile, ...commandArgv]
 }
 
-async function readLockOwner(lockPath) {
-  try {
-    return JSON.parse(await readFile(lockPath, 'utf8'))
-  } catch {
-    return undefined
-  }
-}
-
-export async function acquireDeviceLock(real, label, lockDir = tmpdir()) {
-  const lockPath = lockPathFor(real, lockDir)
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    let handle
-    try {
-      handle = await open(lockPath, 'wx', 0o600)
-    } catch (error) {
-      if (error.code !== 'EEXIST') throw error
-      const owner = await readLockOwner(lockPath)
-      if (owner && owner.pid !== process.pid && !isAlive(owner.pid)) {
-        await rm(lockPath, { force: true })
-        continue
-      }
-      return { ok: false, holder: owner?.label ?? 'unknown' }
-    }
-    await handle.writeFile(JSON.stringify({ pid: process.pid, label, since: Date.now() }))
-    return {
-      ok: true,
-      lockPath,
-      release: async () => {
-        await handle.close()
-        await rm(lockPath, { force: true })
-      },
-    }
-  }
-  const owner = await readLockOwner(lockPathFor(real, lockDir))
-  return { ok: false, holder: owner?.label ?? 'unknown' }
-}
-
-export async function withDeviceLock(real, label, lockDir, fn) {
-  const lock = await acquireDeviceLock(real, label, lockDir)
-  if (!lock.ok) {
-    throw argError(`device is busy: ${real} is held by another operation (${lock.holder}); retry after it finishes`)
-  }
-  try {
-    return await fn()
-  } finally {
-    await lock.release()
+function busyResult(device) {
+  return {
+    ok: false,
+    summary: `device is busy: ${device} is held by another operation; retry after it finishes.`,
+    output: '',
   }
 }
 
@@ -282,6 +237,17 @@ async function runInTempDir(fn) {
   }
 }
 
+function lockDirOf(config) {
+  const dir = config.lockDir === undefined || config.lockDir === '' ? tmpdir() : String(config.lockDir)
+  if (!path.isAbsolute(dir)) throw argError('config.lockDir must be an absolute directory')
+  return dir
+}
+
+async function lockfileFor(device, lockDir) {
+  await mkdir(lockDir, { recursive: true })
+  return lockPathFor(device, lockDir)
+}
+
 // ---- process runner (argv only, no shell, bounded output, waits for close) ----
 
 export function runProcess(file, args, { cwd, env, timeoutMs = 60000, signal, maxOutputBytes = 65536 } = {}) {
@@ -323,7 +289,7 @@ export function runProcess(file, args, { cwd, env, timeoutMs = 60000, signal, ma
       stopReason = reason
       if (child.exitCode === null) child.kill('SIGKILL')
       // Do not resolve here: wait for the 'close' event so the process has
-      // actually exited before any device lock is released.
+      // actually exited before the caller proceeds.
     }
     const onAbort = () => requestStop('abort')
 
@@ -345,7 +311,7 @@ export function runProcess(file, args, { cwd, env, timeoutMs = 60000, signal, ma
   })
 }
 
-// ---- esptool (v5 dashed subcommands) ----
+// ---- esptool (v5 dashed subcommands, flock-wrapped) ----
 
 function esptoolSubcommand(subArgs, config) {
   const argv = []
@@ -362,13 +328,15 @@ function esptoolSubcommand(subArgs, config) {
 
 async function runEsptool(config, device, subArgs, { timeoutMs = 30000, signal, cwd } = {}) {
   const executable = await resolveExecutable(config.esptool, 'esptool')
+  const flock = await resolveExecutable(config.flock, 'flock')
   const argv = ['--port', device, ...esptoolSubcommand(subArgs, config)]
-  return runProcess(executable, argv, {
+  const lockfile = await lockfileFor(device, lockDirOf(config))
+  return runProcess(flock, flockWrapArgv(lockfile, [executable, ...argv]), {
     cwd,
     env: sanitizedEnv(),
     timeoutMs,
     signal,
-    maxOutputBytes: config.maxOutputBytes,
+    maxOutputBytes: outputByteLimit(config),
   })
 }
 
@@ -386,7 +354,9 @@ function summarize(result, okText, failText) {
 
 export async function runChipInfo(config, device, { signal, cwd } = {}) {
   const id = await runEsptool(config, device, ['chip-id'], { timeoutMs: 30000, signal, cwd })
+  if (id.code === FLOCK_BUSY) return busyResult(device)
   const flash = await runEsptool(config, device, ['flash-id'], { timeoutMs: 30000, signal, cwd })
+  if (flash.code === FLOCK_BUSY) return busyResult(device)
   const idOk = id.started === true && id.code === 0 && !id.timedOut && !id.aborted
   const flashOk = flash.started === true && flash.code === 0 && !flash.timedOut && !flash.aborted
   return {
@@ -398,12 +368,108 @@ export async function runChipInfo(config, device, { signal, cwd } = {}) {
   }
 }
 
-export async function runReset(config, device, { signal, cwd } = {}) {
-  const result = await runEsptool(config, device, ['run'], { timeoutMs: 30000, signal, cwd })
-  return summarize(result, `Reset ${device} into the running application.`, 'esptool run failed')
+// ---- serial monitor (isolated Python helper, flock-wrapped) ----
+
+export const MONITOR_SCRIPT = [
+  "import sys, time",
+  "import serial",
+  "dev, baud_s, dur_s, max_s = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]",
+  "baud = int(baud_s)",
+  "dur = float(dur_s) / 1000.0",
+  "maxb = int(max_s)",
+  "try:",
+  "    ser = serial.Serial(dev, baud, timeout=0.1, exclusive=True)",
+  "except Exception as exc:",
+  "    print('serial open failed: %s' % exc, file=sys.stderr)",
+  "    sys.exit(2)",
+  "try:",
+  "    end = time.time() + dur",
+  "    buf = bytearray()",
+  "    while time.time() < end:",
+  "        chunk = ser.read(4096)",
+  "        if chunk:",
+  "            buf.extend(chunk)",
+  "            if len(buf) > maxb:",
+  "                buf = buf[-maxb:]",
+  "        else:",
+  "            time.sleep(0.02)",
+  "finally:",
+  "    ser.close()",
+  "sys.stdout.buffer.write(bytes(buf))",
+].join('\n')
+
+function byteLimit(value, name, fallback) {
+  const n = Number(value ?? fallback)
+  if (!Number.isInteger(n) || n < 256 || n > 10485760) {
+    throw argError(`config.${name} must be an integer between 256 and 10485760`)
+  }
+  return n
 }
 
-// ---- flash manifest (owner-authored, verifiable segment list) ----
+function monitorByteLimit(config) {
+  return byteLimit(config.monitorMaxBytes, 'monitorMaxBytes', 65536)
+}
+
+function outputByteLimit(config) {
+  return byteLimit(config.maxOutputBytes, 'maxOutputBytes', 65536)
+}
+
+export async function runMonitor(config, device, durationMs, baud, { signal, cwd } = {}) {
+  const maxBytes = monitorByteLimit(config)
+  const executable = await resolveExecutable(config.python, 'python')
+  const flock = await resolveExecutable(config.flock, 'flock')
+  // `-I` isolates the interpreter from PYTHONPATH / user site and environment.
+  const argv = ['-I', '-c', MONITOR_SCRIPT, device, String(baud), String(durationMs), String(maxBytes)]
+  const lockfile = await lockfileFor(device, lockDirOf(config))
+  const result = await runProcess(flock, flockWrapArgv(lockfile, [executable, ...argv]), {
+    cwd,
+    env: sanitizedEnv(),
+    timeoutMs: durationMs + 5000,
+    signal,
+    maxOutputBytes: outputByteLimit(config),
+  })
+  if (result.code === FLOCK_BUSY) return busyResult(device)
+  const output = tail(`${result.out}\n${result.err}`.trim())
+  const ok = result.started === true && result.code === 0 && !result.timedOut && !result.aborted
+  return {
+    ok,
+    summary: ok
+      ? `Captured serial output from ${device} for ${durationMs} ms at ${baud} baud.`
+      : `Serial monitor on ${device} failed (exit ${result.code})${result.timedOut ? ' (timeout)' : ''}${result.aborted ? ' (aborted)' : ''}.`,
+    output,
+  }
+}
+
+// ---- argument validation ----
+
+function durationOf(args) {
+  const value = Number(args.durationMs ?? 5000)
+  if (!Number.isInteger(value) || value < 100 || value > 60000) {
+    throw argError('durationMs must be an integer between 100 and 60000')
+  }
+  return value
+}
+
+function baudOf(args, config) {
+  const value = Number(args.baud ?? config.baud ?? 115200)
+  if (!Number.isInteger(value) || value < 300 || value > 4000000) {
+    throw argError('baud must be an integer between 300 and 4000000')
+  }
+  return value
+}
+
+async function cwdOf(ctx, exec) {
+  if (exec.agent !== undefined) {
+    return await ctx.workingDirectory.ensure(exec.agent, exec.signal)
+  }
+  return process.cwd()
+}
+
+// ---- flash-manifest groundwork (E1.02, NOT wired to any tool) ----
+//
+// Flashing is unconditionally blocked on this stage. The manifest verifier is
+// retained only as groundwork for the E1.02 authorization design; no tool
+// registers it and no write path exists.
 
 function offsetOf(value) {
   const s = String(value ?? '').trim()
@@ -449,7 +515,7 @@ function underRoot(file, roots) {
 
 export async function loadManifest(manifestPath, artifactRoots) {
   const roots = await canonicalArtifactRoots(artifactRoots)
-  if (roots.length === 0) throw argError('no artifact roots configured: the owner must set config.artifactRoots')
+  if (roots.length === 0) throw argError('no artifact roots configured')
 
   const abs = path.resolve(manifestPath)
   let real
@@ -459,14 +525,9 @@ export async function loadManifest(manifestPath, artifactRoots) {
     throw argError(`manifest not found: ${manifestPath}`)
   }
   if (!underRoot(real, roots)) {
-    throw argError(`manifest is not inside an owner-configured artifact root: ${manifestPath}`)
+    throw argError(`manifest is not inside an artifact root: ${manifestPath}`)
   }
-  let info
-  try {
-    info = await stat(real)
-  } catch {
-    throw argError(`manifest cannot be stat'ed: ${manifestPath}`)
-  }
+  const info = await stat(real)
   if (!info.isFile()) throw argError(`manifest is not a regular file: ${manifestPath}`)
 
   let parsed
@@ -518,111 +579,7 @@ export async function loadManifest(manifestPath, artifactRoots) {
   return { segments: resolved }
 }
 
-export async function runFlash(config, device, manifestPath, { signal, cwd } = {}) {
-  const { segments } = await loadManifest(manifestPath, config.artifactRoots)
-  const subArgs = ['write-flash']
-  for (const segment of segments) subArgs.push(segment.offset, segment.file)
-  const result = await runEsptool(config, device, subArgs, { timeoutMs: 300000, signal, cwd })
-  return summarize(
-    result,
-    `Flashed ${segments.length} verified segment(s) onto ${device}.`,
-    'esptool write-flash failed',
-  )
-}
-
-// ---- serial monitor (fixed Python helper, isolated interpreter) ----
-
-export const MONITOR_SCRIPT = [
-  "import sys, time",
-  "import serial",
-  "dev, baud_s, dur_s, max_s = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]",
-  "baud = int(baud_s)",
-  "dur = float(dur_s) / 1000.0",
-  "maxb = int(max_s)",
-  "try:",
-  "    ser = serial.Serial(dev, baud, timeout=0.1, exclusive=True)",
-  "except Exception as exc:",
-  "    print('serial open failed: %s' % exc, file=sys.stderr)",
-  "    sys.exit(2)",
-  "try:",
-  "    end = time.time() + dur",
-  "    buf = bytearray()",
-  "    while time.time() < end:",
-  "        chunk = ser.read(4096)",
-  "        if chunk:",
-  "            buf.extend(chunk)",
-  "            if len(buf) > maxb:",
-  "                buf = buf[-maxb:]",
-  "        else:",
-  "            time.sleep(0.02)",
-  "finally:",
-  "    ser.close()",
-  "sys.stdout.buffer.write(bytes(buf))",
-].join('\n')
-
-function monitorByteLimit(config) {
-  const value = Number(config.monitorMaxBytes ?? 65536)
-  if (!Number.isInteger(value) || value < 256 || value > 10485760) {
-    throw argError('config.monitorMaxBytes must be an integer between 256 and 10485760')
-  }
-  return value
-}
-
-export async function runMonitor(config, device, durationMs, baud, { signal, cwd } = {}) {
-  const maxBytes = monitorByteLimit(config)
-  const executable = await resolveExecutable(config.python, 'python')
-  // `-I` isolates the interpreter from PYTHONPATH / user site and environment.
-  const argv = ['-I', '-c', MONITOR_SCRIPT, device, String(baud), String(durationMs), String(maxBytes)]
-  const result = await runProcess(executable, argv, {
-    cwd,
-    env: sanitizedEnv(),
-    timeoutMs: durationMs + 5000,
-    signal,
-    maxOutputBytes: config.maxOutputBytes,
-  })
-  const output = tail(`${result.out}\n${result.err}`.trim())
-  const ok = result.started === true && result.code === 0 && !result.timedOut && !result.aborted
-  return {
-    ok,
-    summary: ok
-      ? `Captured serial output from ${device} for ${durationMs} ms at ${baud} baud.`
-      : `Serial monitor on ${device} failed (exit ${result.code})${result.timedOut ? ' (timeout)' : ''}${result.aborted ? ' (aborted)' : ''}.`,
-    output,
-  }
-}
-
-// ---- argument validation ----
-
-function durationOf(args) {
-  const value = Number(args.durationMs ?? 5000)
-  if (!Number.isInteger(value) || value < 100 || value > 60000) {
-    throw argError('durationMs must be an integer between 100 and 60000')
-  }
-  return value
-}
-
-function baudOf(args, config) {
-  const value = Number(args.baud ?? config.baud ?? 115200)
-  if (!Number.isInteger(value) || value < 300 || value > 4000000) {
-    throw argError('baud must be an integer between 300 and 4000000')
-  }
-  return value
-}
-
-async function cwdOf(ctx, exec) {
-  if (exec.agent !== undefined) {
-    return await ctx.workingDirectory.ensure(exec.agent, exec.signal)
-  }
-  return process.cwd()
-}
-
-async function manifestPathOf(cwd, manifest) {
-  if (typeof manifest !== 'string' || manifest.trim() === '') throw argError('manifest is required')
-  if (/[\r\n"]/.test(manifest)) throw argError('manifest path must not contain newlines or double quotes')
-  return path.resolve(cwd, manifest)
-}
-
-// ---- tool factories ----
+// ---- tool factories (chip-info + monitor only) ----
 
 function renderOutput(_args, value) {
   return [{
@@ -631,26 +588,17 @@ function renderOutput(_args, value) {
   }]
 }
 
-function lockDirOf(config) {
-  const dir = config.lockDir === undefined || config.lockDir === '' ? tmpdir() : String(config.lockDir)
-  if (!path.isAbsolute(dir)) throw argError('config.lockDir must be an absolute directory')
-  return dir
-}
-
 export function chipInfoTool(ctx, config) {
   return {
     name: 'esp32_chip_info',
     description:
-      'Read chip and flash identity from an owner-configured ESP32 serial device via esptool. Read-only: no flash or eFuse write. The MAC address is always redacted.',
+      'Read chip and flash identity from an owner-configured ESP32 serial device via esptool. No flash or eFuse write; the MAC address is always redacted. Note: identifying the chip resets the MCU into the bootloader stub, so this is not read-only with respect to the running application.',
     parameters: { type: 'object', additionalProperties: false, properties: { device: DEVICE_PARAMETER } },
     output: { schema: OUTPUT_SCHEMA, render: renderOutput },
     async execute(args, exec) {
       const device = await resolveDevice(args, config)
-      const lockDir = lockDirOf(config)
       const cwd = await cwdOf(ctx, exec)
-      return runInTempDir((dir) =>
-        withDeviceLock(device, 'chip-info', lockDir, () =>
-          runChipInfo(config, device, { signal: exec.signal, cwd: dir })))
+      return runInTempDir((dir) => runChipInfo(config, device, { signal: exec.signal, cwd: dir }))
     },
   }
 }
@@ -674,63 +622,8 @@ export function monitorTool(ctx, config) {
       const device = await resolveDevice(args, config)
       const durationMs = durationOf(args)
       const baud = baudOf(args, config)
-      const lockDir = lockDirOf(config)
       const cwd = await cwdOf(ctx, exec)
-      return runInTempDir((dir) =>
-        withDeviceLock(device, 'monitor', lockDir, () =>
-          runMonitor(config, device, durationMs, baud, { signal: exec.signal, cwd: dir })))
-    },
-  }
-}
-
-export function resetTool(ctx, config) {
-  return {
-    name: 'esp32_reset',
-    description:
-      'Reset an owner-configured ESP32 device into its running application via esptool. Non-destructive: no flash or eFuse write.',
-    parameters: { type: 'object', additionalProperties: false, properties: { device: DEVICE_PARAMETER } },
-    output: { schema: OUTPUT_SCHEMA, render: renderOutput },
-    async execute(args, exec) {
-      const device = await resolveDevice(args, config)
-      const lockDir = lockDirOf(config)
-      const cwd = await cwdOf(ctx, exec)
-      return runInTempDir((dir) =>
-        withDeviceLock(device, 'reset', lockDir, () =>
-          runReset(config, device, { signal: exec.signal, cwd: dir })))
-    },
-  }
-}
-
-export function flashTool(ctx, config) {
-  return {
-    name: 'esp32_flash',
-    description:
-      'Flash an owner-authored, verified manifest (segments with sha256/size/offset) onto an owner-configured ESP32 device. Disabled until the owner sets config.allowFlash=true and config.artifactRoots. Never erases all flash and never writes eFuse.',
-    parameters: {
-      type: 'object',
-      additionalProperties: false,
-      properties: {
-        manifest: { type: 'string', description: 'Path to the owner-authored flash manifest JSON (must be inside an artifact root).' },
-        device: DEVICE_PARAMETER,
-      },
-      required: ['manifest'],
-    },
-    output: { schema: OUTPUT_SCHEMA, render: renderOutput },
-    async execute(args, exec) {
-      if (config.allowFlash !== true) {
-        return {
-          ok: false,
-          summary: 'flash is disabled by configuration; the owner must set config.allowFlash=true before this operation is authorized.',
-          output: '',
-        }
-      }
-      const device = await resolveDevice(args, config)
-      const lockDir = lockDirOf(config)
-      const cwd = await cwdOf(ctx, exec)
-      const manifest = await manifestPathOf(cwd, args.manifest)
-      return runInTempDir((dir) =>
-        withDeviceLock(device, 'flash', lockDir, () =>
-          runFlash(config, device, manifest, { signal: exec.signal, cwd: dir })))
+      return runInTempDir((dir) => runMonitor(config, device, durationMs, baud, { signal: exec.signal, cwd: dir }))
     },
   }
 }
@@ -740,8 +633,6 @@ export function apply(ctx, config = {}) {
   const disposers = [
     ctx.tools.register(chipInfoTool(ctx, settings)),
     ctx.tools.register(monitorTool(ctx, settings)),
-    ctx.tools.register(resetTool(ctx, settings)),
-    ctx.tools.register(flashTool(ctx, settings)),
   ]
   return () => {
     for (const dispose of disposers) dispose()

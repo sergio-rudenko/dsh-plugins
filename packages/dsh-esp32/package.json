@@ -1,7 +1,7 @@
 {
   "name": "@sa100/dsh-esp32",
   "version": "0.1.0",
-  "description": "DSH host tools for owner-configured ESP32 serial access: read-only chip info, bounded serial monitor, reset, and gated flash via esptool.",
+  "description": "DSH host tools for owner-configured ESP32 serial access: read-only chip info and a bounded serial monitor via esptool.",
   "type": "module",
   "main": "index.js",
   "exports": {
@@ -26,7 +26,6 @@
     "esptool",
     "serial",
     "uart",
-    "flash",
     "embedded"
   ],
   "homepage": "https://github.com/sergio-rudenko/dsh-plugins/tree/main/packages/dsh-esp32",

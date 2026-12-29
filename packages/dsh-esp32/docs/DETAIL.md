@@ -9,26 +9,19 @@ one-shot approval prompt are not involved.
 
 ### `esp32_chip_info`
 
-`esptool chip-id` + `flash-id`. Read-only for flash/eFuse; the MAC address is
-always redacted.
+`esptool chip-id` + `flash-id`. No flash/eFuse write; the MAC is always
+redacted. Identifying the chip resets the MCU into the bootloader stub, so it is
+not read-only with respect to the running application.
 
 ### `esp32_monitor`
 
-Bounded-time serial console capture (`durationMs` 100–60000, `baud`). The
-helper runs with `python3 -I` in a sanitized environment and a temp working
-directory, so workspace `serial.py`/`PYTHONPATH` cannot shadow `pyserial`.
+Bounded-time serial console capture (`durationMs` 100–60000, `baud`). The helper
+runs with `python3 -I` in a sanitized environment and a temp working directory.
 Output is tail-capped and not secret-redacted.
 
-### `esp32_reset`
-
-`esptool run` — re-enter the running application. No flash/eFuse write.
-
-### `esp32_flash`
-
-Flashes an **owner-authored manifest** (segments with `sha256`/`size`/`offset`),
-verified against `config.artifactRoots`, via a single `esptool write-flash`.
-Disabled until `config.allowFlash=true`. Never `erase-flash`/`--erase-all`/
-`--verify`/eFuse.
+> No `esp32_flash`/`esp32_reset` tool is registered. Flashing is unconditionally
+> blocked until the E1.02 authorization design; the flash-manifest verifier is
+> retained only as exported groundwork and is not wired to any tool.
 
 ## Configuration
 
@@ -37,22 +30,21 @@ Disabled until `config.allowFlash=true`. Never `erase-flash`/`--erase-all`/
   name: '@sa100/dsh-esp32'
   config:
     device: /dev/serial/by-id/usb-<VENDOR>_<PRODUCT>-if00-port0
-    allowFlash: false
-    artifactRoots: []
 ```
 
 Set `device` to a stable `/dev/serial/by-id/…` path (fallback `/dev/serial/by-path/…`);
 never a bare `/dev/ttyUSB*`. The model may only select devices from the owner
-allowlist, and every device must resolve to a serial TTY under `/dev`.
+allowlist, and every device must resolve canonically to a serial TTY under
+`/dev`.
 
 ## Security
 
-- Device allowlist + serial-TTY type check + canonical path on every call.
-- No shell string, no arbitrary argv, no arbitrary device or file/offset.
+- Device allowlist + canonical `/dev` path + serial-TTY type check.
+- Cross-process lock via `flock -F -n -x` (kernel-released, no stale state, no
+  lock-file deletion); BUSY on contention; fail-closed on disconnect.
+- No shell string, no arbitrary argv, no arbitrary device.
 - Trusted executables; children run in a temp cwd with a minimal env (no
   `PYTHONPATH`); monitor uses `python3 -I`.
-- Cross-process lock keyed by canonical device path, released only after the
-  child fully exits; BUSY on contention; stale locks reclaimed.
 - Bounded output accumulation; esptool diagnostics MAC-redacted.
 
 ## License

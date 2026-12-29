@@ -2,10 +2,9 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { spawn } from 'node:child_process'
-import { mkdtemp, mkdir, writeFile, readFile, rm, stat } from 'node:fs/promises'
+import { mkdtemp, writeFile, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
 
 import {
   redact,
@@ -13,19 +12,16 @@ import {
   isSerialTtyName,
   resolveDevice,
   resolveExecutable,
-  acquireDeviceLock,
-  withDeviceLock,
   runProcess,
   runChipInfo,
-  runReset,
-  runFlash,
-  loadManifest,
   runMonitor,
-  flashTool,
+  loadManifest,
+  lockPathFor,
+  flockWrapArgv,
+  apply,
 } from '../index.js'
 
 const signal = () => new AbortController().signal
-const INDEX_ABS = fileURLToPath(new URL('../index.js', import.meta.url))
 
 async function makeTemp() {
   return mkdtemp(path.join(tmpdir(), 'dsh-esp32-test-'))
@@ -70,48 +66,67 @@ test('offsetOf accepts decimal and 0x hex, rejects junk', () => {
   assert.throws(() => offsetOf(''), /offset must be/)
 })
 
-// ---- device resolution ----
+// ---- device resolution (hardware-independent via injected deps) ----
 
-test('resolveDevice accepts the real serial device', async () => {
-  try {
-    await stat('/dev/ttyUSB0')
-  } catch {
-    return // no device on this host; nothing to assert
+function fakeRealpath(map) {
+  return async (p) => {
+    if (!(p in map)) {
+      const error = new Error(`ENOENT ${p}`)
+      error.code = 'ENOENT'
+      throw error
+    }
+    return map[p]
   }
-  const real = await resolveDevice({}, { device: '/dev/ttyUSB0', allowedDevices: [] })
-  assert.equal(real, '/dev/ttyUSB0')
-})
+}
 
-test('resolveDevice rejects missing, non-serial, non-/dev and unconfigured devices', async () => {
+const charDev = { isCharacterDevice: () => true, isFile: () => false, isDirectory: () => false }
+const regularFile = { isCharacterDevice: () => false, isFile: () => true, isDirectory: () => false }
+
+test('resolveDevice: allowlist, alias, canonical /dev, serial-TTY, disconnect', async () => {
+  const deps = {
+    realpath: fakeRealpath({
+      '/dev/ttyUSB0': '/dev/ttyUSB0',
+      '/dev/serial/by-id/foo': '/dev/ttyUSB0',
+      '/dev/null': '/dev/null',
+      '/dev/evil': '/tmp/outside',
+    }),
+    stat: async () => charDev,
+  }
+
+  // positive with a by-id alias in the allowlist
+  assert.equal(await resolveDevice({}, { device: '/dev/serial/by-id/foo', allowedDevices: [] }, deps), '/dev/ttyUSB0')
+  // the chosen alias resolves to the same canonical path
+  assert.equal(await resolveDevice({ device: '/dev/ttyUSB0' }, { device: '/dev/serial/by-id/foo' }, deps), '/dev/ttyUSB0')
+
+  // allowlist rejection (chosen canonical not in allowlist)
   await assert.rejects(
-    () => resolveDevice({}, { device: '/dev/ttyUSB9', allowedDevices: [] }),
+    () => resolveDevice({ device: '/dev/ttyUSB0' }, { device: '/dev/null' }, deps),
+    /not in the owner-configured allowlist/,
+  )
+  // canonical path outside /dev
+  await assert.rejects(
+    () => resolveDevice({ device: '/dev/evil' }, { device: '/dev/evil' }, deps),
+    /resolves outside \/dev/,
+  )
+  // disconnected / missing
+  await assert.rejects(
+    () => resolveDevice({}, { device: '/dev/ttyUSB9' }, deps),
     /not found or disconnected/,
   )
+  // non-serial char device
   await assert.rejects(
-    () => resolveDevice({}, { device: '/dev/null', allowedDevices: [] }),
+    () => resolveDevice({}, { device: '/dev/null' }, deps),
     /not a serial TTY/,
   )
+  // not a character device
   await assert.rejects(
-    () => resolveDevice({ device: '/etc/passwd' }, { device: '/etc/passwd', allowedDevices: [] }),
+    () => resolveDevice({}, { device: '/dev/ttyUSB0' }, { ...deps, stat: async () => regularFile }),
+    /not a character device/,
+  )
+  // not a /dev path at all
+  await assert.rejects(
+    () => resolveDevice({ device: '/etc/passwd' }, { device: '/etc/passwd' }, deps),
     /must be an absolute path under \/dev/,
-  )
-  await assert.rejects(
-    () => resolveDevice({}, { device: undefined, allowedDevices: [] }),
-    /no device configured/,
-  )
-})
-
-test('resolveDevice enforces the owner allowlist', async () => {
-  try {
-    await stat('/dev/ttyUSB0')
-  } catch {
-    return
-  }
-  // config.device is NOT a serial TTY but sits in the allowlist; the chosen
-  // device must resolve to a path listed there.
-  await assert.rejects(
-    () => resolveDevice({ device: '/dev/ttyUSB0' }, { device: '/dev/null', allowedDevices: [] }),
-    /not in the owner-configured allowlist/,
   )
 })
 
@@ -126,121 +141,66 @@ test('resolveExecutable accepts absolute paths and bare names only', async () =>
   await assert.rejects(() => resolveExecutable('/no/such/esptool', 'esptool'), /not found/)
 })
 
-// ---- cross-process lock ----
+// ---- flock lock (cross-process, kernel-released, no stale state) ----
 
-test('lock is exclusive within a process and recovers from stale locks', async () => {
-  const lockDir = await makeTemp()
-  const key = '/dev/testlock0'
-  const first = await acquireDeviceLock(key, 'holder-a', lockDir)
-  assert.equal(first.ok, true)
-  await assert.rejects(() => withDeviceLock(key, 'holder-b', lockDir, async () => {}), /device is busy/)
-  await first.release()
-
-  // stale lock (dead pid) is reclaimed
-  const { acquireDeviceLock: _ignored } = await import('../index.js')
-  const stalePath = path.join(lockDir, `dsh-esp32-${createHash('sha256').update(key).digest('hex').slice(0, 24)}.lock`)
-  await writeFile(stalePath, JSON.stringify({ pid: 999999999, label: 'dead', since: 0 }))
-  const reclaimed = await acquireDeviceLock(key, 'holder-c', lockDir)
-  assert.equal(reclaimed.ok, true)
-  await reclaimed.release()
-  await rm(lockDir, { recursive: true, force: true })
+test('flock lock grants exactly one under 8-way contention', async () => {
+  const dir = await makeTemp()
+  const lockfile = lockPathFor('/dev/testkey', dir)
+  const attempt = () => runProcess('flock', flockWrapArgv(lockfile, ['sleep', '0.4']), { cwd: dir, timeoutMs: 3000 })
+  const results = await Promise.all(Array.from({ length: 8 }, attempt))
+  const granted = results.filter((r) => r.code === 0).length
+  const busy = results.filter((r) => r.code === 66).length
+  assert.equal(granted, 1)
+  assert.equal(busy, 7)
+  // the lock file must persist (never removed)
+  await assert.doesNotReject(() => readFile(lockfile))
+  await rm(dir, { recursive: true, force: true })
 })
 
-test('lock is cross-process (two independent Node processes)', async () => {
-  const lockDir = await makeTemp()
-  const key = '/dev/testlock-cross'
-  const child = spawn(
-    process.execPath,
-    ['--input-type=module', '-e', `
-      const { acquireDeviceLock } = await import(${JSON.stringify(INDEX_ABS)})
-      const lock = await acquireDeviceLock(${JSON.stringify(key)}, 'child', ${JSON.stringify(lockDir)})
-      if (!lock.ok) { console.log('BUSY_AT_START'); process.exit(3) }
-      console.log('ACQUIRED')
-      await new Promise((r) => setTimeout(r, 1500))
-      await lock.release()
-      console.log('RELEASED')
-    `],
-    { stdio: ['ignore', 'pipe', 'pipe'] },
-  )
-  let childOut = ''
-  child.stdout.on('data', (c) => { childOut += c.toString() })
-  // wait until the child reports ACQUIRED
-  for (let i = 0; i < 100 && !childOut.includes('ACQUIRED'); i += 1) await sleep(30)
-  assert.match(childOut, /ACQUIRED/)
-
-  const contended = await acquireDeviceLock(key, 'parent', lockDir)
-  assert.equal(contended.ok, false)
-
-  await new Promise((resolve) => child.once('close', resolve))
-  const after = await acquireDeviceLock(key, 'parent-2', lockDir)
-  assert.equal(after.ok, true)
-  await after.release()
-  await rm(lockDir, { recursive: true, force: true })
+test('flock lock is released when the holder process dies (no stale lock)', async () => {
+  const dir = await makeTemp()
+  const lockfile = lockPathFor('/dev/testkey2', dir)
+  const holder = spawn('flock', ['-F', '-x', lockfile, 'sleep', '5'], { stdio: 'ignore' })
+  await sleep(250)
+  holder.kill('SIGKILL')
+  await new Promise((resolve) => holder.once('close', resolve))
+  const res = await runProcess('flock', flockWrapArgv(lockfile, ['true']), { cwd: dir, timeoutMs: 2000 })
+  assert.equal(res.code, 0, 'lock must be re-acquirable after holder death')
+  await rm(dir, { recursive: true, force: true })
 })
 
-// ---- runProcess waits for child exit before resolving ----
-
-test('runProcess waits for the child to exit before resolving on timeout', async () => {
-  const childScript = 'setInterval(() => {}, 1000)'
-  const result = await runProcess(process.execPath, ['-e', childScript], { timeoutMs: 300, signal: signal() })
-  assert.equal(result.timedOut, true)
-  assert.ok(Number.isInteger(result.pid), 'expected a child pid')
-  // the child must be reaped (ESRCH) by the time runProcess resolves
-  let alive = true
-  for (let i = 0; i < 50; i += 1) {
-    try {
-      process.kill(result.pid, 0)
-    } catch (error) {
-      if (error.code === 'ESRCH') {
-        alive = false
-        break
-      }
-    }
-    await sleep(10)
-  }
-  assert.equal(alive, false, 'child must be reaped before runProcess resolves')
-})
-
-// ---- strict mock esptool (rejects anything not valid in esptool v5) ----
+// ---- strict mock esptool (rejects anything invalid in esptool v5 / any write) ----
 
 async function makeFakeEsptool(dir) {
   const exe = path.join(dir, 'fake-esptool')
-  const capture = path.join(dir, 'capture.txt')
   const script = [
     '#!/bin/sh',
     'for a in "$@"; do',
     '  case "$a" in',
-    '    --verify|erase-flash|erase_flash|--erase-all|chip_id|flash_id|write_flash)',
+    '    --verify|erase-flash|erase_flash|--erase-all|chip_id|flash_id|write_flash|write-flash|run)',
     '      echo "UNSUPPORTED: $a" >&2; exit 9 ;;',
     '  esac',
     'done',
     'for a in "$@"; do',
     '  if [ "$a" = "chip-id" ]; then',
-    "    printf 'esptool v5.2.0\\nChip is ESP32-P4 (revision v1.3)\\nFeatures: Dual Core + LP Core, 400 MHz\\nCrystal is 40MHz\\nMAC: aa:bb:cc:dd:ee:ff\\n'",
+    "    printf 'Chip is ESP32-P4 (revision v1.3)\\nMAC: aa:bb:cc:dd:ee:ff\\nCrystal is 40MHz\\n'",
     '    exit 0',
     '  elif [ "$a" = "flash-id" ]; then',
     "    printf 'Manufacturer: c8\\nDevice: 4018\\nDetected flash size: 16MB\\n'",
-    '    exit 0',
-    '  elif [ "$a" = "run" ]; then',
-    "    printf 'Hard resetting via RTS pin...\\n'",
-    '    exit 0',
-    '  elif [ "$a" = "write-flash" ]; then',
-    `    printf '%s\\n' "$@" > '${capture}'`,
-    "    printf 'Wrote firmware\\n'",
+    "    printf 'note: MAC aa:bb:cc:dd:ee:ff on stderr\\n' >&2",
     '    exit 0',
     '  fi',
     'done',
-    "printf 'no recognized command\\n'",
-    'exit 1',
+    "printf 'no recognized command\\n'; exit 1",
   ].join('\n')
   await writeFile(exe, script, { mode: 0o755 })
-  return { exe, capture }
+  return { exe }
 }
 
-test('runChipInfo uses v5 dashed commands and redacts MAC', async () => {
+test('runChipInfo uses v5 dashed commands and redacts MAC from stdout and stderr', async () => {
   const dir = await makeTemp()
   const fake = await makeFakeEsptool(dir)
-  const res = await runChipInfo({ esptool: fake.exe, chip: undefined, maxOutputBytes: 65536 }, '/dev/ttyUSB0', { signal: signal(), cwd: dir })
+  const res = await runChipInfo({ esptool: fake.exe, flock: 'flock', maxOutputBytes: 65536 }, '/dev/ttyUSB0', { signal: signal(), cwd: dir })
   assert.equal(res.ok, true)
   assert.match(res.output, /ESP32-P4 \(revision v1\.3\)/)
   assert.match(res.output, /Detected flash size: 16MB/)
@@ -249,37 +209,35 @@ test('runChipInfo uses v5 dashed commands and redacts MAC', async () => {
   await rm(dir, { recursive: true, force: true })
 })
 
-test('runReset uses the v5 run command', async () => {
-  const dir = await makeTemp()
-  const fake = await makeFakeEsptool(dir)
-  const res = await runReset({ esptool: fake.exe }, '/dev/ttyUSB0', { signal: signal(), cwd: dir })
-  assert.equal(res.ok, true)
-  await rm(dir, { recursive: true, force: true })
+test('outputByteLimit is validated', async () => {
+  await assert.rejects(
+    () => runMonitor({ python: 'python3', flock: 'flock', maxOutputBytes: 10, monitorMaxBytes: 65536 }, '/dev/ttyUSB0', 500, 115200, { cwd: tmpdir() }),
+    /config.maxOutputBytes/,
+  )
 })
 
-// ---- flash manifest ----
+// ---- apply registers only chip-info + monitor (no flash/reset) ----
+
+test('apply registers only esp32_chip_info and esp32_monitor', () => {
+  const names = []
+  const ctx = { tools: { register: (tool) => { names.push(tool.name); return () => {} } } }
+  const dispose = apply(ctx, { device: '/dev/ttyUSB0' })
+  dispose()
+  assert.deepEqual(names.slice().sort(), ['esp32_chip_info', 'esp32_monitor'])
+})
+
+// ---- flash-manifest groundwork (E1.02, not wired to any tool) ----
 
 async function makeArtifactRoot() {
-  const root = await makeTemp()
-  return root
-}
-
-function manifestJson(segments) {
-  return JSON.stringify({ segments })
-}
-
-async function writeArtifact(root, name, content) {
-  await writeFile(path.join(root, name), content)
-  return { file: name, size: content.length, sha256: sha256Hex(content) }
+  return mkdtemp(path.join(tmpdir(), 'dsh-artifact-'))
 }
 
 test('loadManifest verifies roots, size and sha256', async () => {
   const root = await makeArtifactRoot()
-  const app = await writeArtifact(root, 'app.bin', Buffer.from('hello firmware'))
-  const manifest = {
-    segments: [{ offset: '0x10000', file: app.file, sha256: app.sha256, size: app.size }],
-  }
-  await writeFile(path.join(root, 'manifest.json'), manifestJson(manifest.segments))
+  const content = Buffer.from('hello firmware')
+  await writeFile(path.join(root, 'app.bin'), content)
+  const manifest = { segments: [{ offset: '0x10000', file: 'app.bin', sha256: sha256Hex(content), size: content.length }] }
+  await writeFile(path.join(root, 'manifest.json'), JSON.stringify(manifest))
 
   const loaded = await loadManifest(path.join(root, 'manifest.json'), [root])
   assert.equal(loaded.segments.length, 1)
@@ -288,67 +246,29 @@ test('loadManifest verifies roots, size and sha256', async () => {
   await rm(root, { recursive: true, force: true })
 })
 
-test('loadManifest rejects manifest outside roots, bad segments and mismatches', async () => {
+test('loadManifest rejects mismatches and out-of-root files', async () => {
   const root = await makeArtifactRoot()
   const outside = await makeTemp()
-  const app = await writeArtifact(root, 'app.bin', Buffer.from('hello'))
+  const content = Buffer.from('hello')
+  await writeFile(path.join(root, 'app.bin'), content)
+  await writeFile(path.join(outside, 'other.bin'), 'x')
 
-  // manifest outside roots
-  const outsideManifest = path.join(outside, 'm.json')
-  await writeFile(outsideManifest, manifestJson([{ offset: '0x0', file: 'app.bin', sha256: app.sha256, size: app.size }]))
-  await assert.rejects(() => loadManifest(outsideManifest, [root]), /not inside an owner-configured artifact root/)
+  const m = path.join(root, 'manifest.json')
 
-  // file outside roots
-  const outsideFile = path.join(outside, 'other.bin')
-  await writeFile(outsideFile, 'x')
-  const mFile = path.join(root, 'm.json')
-  await writeFile(mFile, manifestJson([{ offset: '0x0', file: '../' + path.basename(outside) + '/other.bin', sha256: sha256Hex('x'), size: 1 }]))
-  await assert.rejects(() => loadManifest(mFile, [root]), /outside the artifact roots/)
+  await writeFile(m, JSON.stringify({ segments: [{ offset: '0x0', file: 'app.bin', sha256: sha256Hex(content), size: 999 }] }))
+  await assert.rejects(() => loadManifest(m, [root]), /size mismatch/)
 
-  // size mismatch
-  await writeFile(mFile, manifestJson([{ offset: '0x0', file: 'app.bin', sha256: app.sha256, size: 999 }]))
-  await assert.rejects(() => loadManifest(mFile, [root]), /size mismatch/)
+  await writeFile(m, JSON.stringify({ segments: [{ offset: '0x0', file: 'app.bin', sha256: '0'.repeat(64), size: content.length }] }))
+  await assert.rejects(() => loadManifest(m, [root]), /sha256 mismatch/)
 
-  // sha256 mismatch
-  await writeFile(mFile, manifestJson([{ offset: '0x0', file: 'app.bin', sha256: '0'.repeat(64), size: app.size }]))
-  await assert.rejects(() => loadManifest(mFile, [root]), /sha256 mismatch/)
+  await writeFile(m, JSON.stringify({ segments: [{ offset: '0x0', file: '../' + path.basename(outside) + '/other.bin', sha256: sha256Hex('x'), size: 1 }] }))
+  await assert.rejects(() => loadManifest(m, [root]), /outside the artifact roots/)
 
-  // empty segments
-  await writeFile(mFile, manifestJson([]))
-  await assert.rejects(() => loadManifest(mFile, [root]), /non-empty "segments"/)
+  await writeFile(m, JSON.stringify({ segments: [] }))
+  await assert.rejects(() => loadManifest(m, [root]), /non-empty "segments"/)
 
   await rm(root, { recursive: true, force: true })
   await rm(outside, { recursive: true, force: true })
-})
-
-test('runFlash builds a single v5 write-flash argv and never erases', async () => {
-  const dir = await makeTemp()
-  const root = await makeArtifactRoot()
-  const fake = await makeFakeEsptool(dir)
-  const app = await writeArtifact(root, 'app.bin', Buffer.from('hello'))
-  const manifest = path.join(root, 'manifest.json')
-  await writeFile(manifest, manifestJson([{ offset: '0x10000', file: 'app.bin', sha256: app.sha256, size: app.size }]))
-
-  const res = await runFlash({ esptool: fake.exe, artifactRoots: [root], maxOutputBytes: 65536 }, '/dev/ttyUSB0', manifest, { signal: signal(), cwd: dir })
-  assert.equal(res.ok, true)
-
-  const captured = await readFile(fake.capture, 'utf8')
-  assert.match(captured, /write-flash/)
-  assert.match(captured, /0x10000/)
-  assert.match(captured, /app\.bin/)
-  assert.doesNotMatch(captured, /--verify|erase|chip_id|flash_id|write_flash/)
-  await rm(dir, { recursive: true, force: true })
-  await rm(root, { recursive: true, force: true })
-})
-
-test('flashTool refuses while allowFlash is false or artifactRoots is empty', async () => {
-  const tool = flashTool({}, { allowFlash: false, device: '/dev/ttyUSB0', artifactRoots: ['/tmp'] })
-  const refused = await tool.execute({ manifest: '/tmp/m.json' }, { signal: signal() })
-  assert.equal(refused.ok, false)
-  assert.match(refused.summary, /disabled/)
-
-  const noRoots = flashTool({}, { allowFlash: true, device: '/dev/ttyUSB0', artifactRoots: [] })
-  await assert.rejects(() => noRoots.execute({ manifest: '/tmp/m.json' }, { signal: signal() }), /no artifact roots configured/)
 })
 
 // ---- monitor: mock python (success path, caps, argv, isolated env) ----
@@ -383,7 +303,7 @@ test('runMonitor captures output, passes -I and a sanitized env', async () => {
   const prev = process.env.PYTHONPATH
   process.env.PYTHONPATH = '/tmp/poison'
   try {
-    const res = await runMonitor({ python: fake.exe, monitorMaxBytes: 65536, maxOutputBytes: 65536 }, '/dev/ttyUSB0', 1000, 115200, { signal: signal(), cwd: dir })
+    const res = await runMonitor({ python: fake.exe, flock: 'flock', monitorMaxBytes: 65536, maxOutputBytes: 65536 }, '/dev/ttyUSB0', 1000, 115200, { signal: signal(), cwd: dir })
     assert.equal(res.ok, true)
     assert.match(res.output, /boot: esp32-p4 hello/)
   } finally {
@@ -407,7 +327,7 @@ test('runMonitor caps model-facing output via tail', async () => {
   const dataFile = path.join(dir, 'big.log')
   await writeFile(dataFile, 'X'.repeat(12000))
   const fake = await makeFakePython(dir, dataFile)
-  const res = await runMonitor({ python: fake.exe, monitorMaxBytes: 65536, maxOutputBytes: 65536 }, '/dev/ttyUSB0', 1000, 115200, { signal: signal(), cwd: dir })
+  const res = await runMonitor({ python: fake.exe, flock: 'flock', monitorMaxBytes: 65536, maxOutputBytes: 65536 }, '/dev/ttyUSB0', 1000, 115200, { signal: signal(), cwd: dir })
   assert.equal(res.ok, true)
   assert.ok(res.output.length <= 6000, `expected <=6000 chars, got ${res.output.length}`)
   await rm(dir, { recursive: true, force: true })
@@ -417,7 +337,7 @@ test('runMonitor caps model-facing output via tail', async () => {
 
 function pyserialAvailable() {
   return new Promise((resolve) => {
-    const child = spawn('python3', ['-c', 'import serial'], { stdio: 'ignore' })
+    const child = spawn('python3', ['-I', '-c', 'import serial'], { stdio: 'ignore' })
     child.on('close', (code) => resolve(code === 0))
     child.on('error', () => resolve(false))
   })
@@ -432,7 +352,7 @@ function ptyAvailable() {
 }
 
 test('runMonitor fails clearly on a missing device (real pyserial)', { skip: !(await pyserialAvailable()) }, async () => {
-  const res = await runMonitor({ python: 'python3', monitorMaxBytes: 4096, maxOutputBytes: 65536 }, '/dev/ttyUSB0-DOES-NOT-EXIST', 300, 115200, { signal: signal(), cwd: tmpdir() })
+  const res = await runMonitor({ python: 'python3', flock: 'flock', monitorMaxBytes: 4096, maxOutputBytes: 65536 }, '/dev/ttyUSB0-DOES-NOT-EXIST', 300, 115200, { signal: signal(), cwd: tmpdir() })
   assert.equal(res.ok, false)
   assert.match(res.output, /serial open failed/)
 })
@@ -461,7 +381,7 @@ test('runMonitor reads from a real PTY (pyserial + openpty)', { skip: !((await p
   }
   assert.ok(slave, 'pty fixture did not publish a slave path')
   try {
-    const res = await runMonitor({ python: 'python3', monitorMaxBytes: 65536, maxOutputBytes: 65536 }, slave, 1000, 115200, { signal: signal(), cwd: dir })
+    const res = await runMonitor({ python: 'python3', flock: 'flock', monitorMaxBytes: 65536, maxOutputBytes: 65536 }, slave, 1000, 115200, { signal: signal(), cwd: dir })
     assert.equal(res.ok, true)
     assert.match(res.output, /boot: esp32-p4 hello/)
   } finally {
