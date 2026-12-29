@@ -49,7 +49,7 @@ a decimal or `0x`-prefixed integer. The operation refuses until the owner sets
 - id: esp32-tools
   name: '@sa100/dsh-esp32'
   config:
-    device: /dev/serial/by-id/usb-1a86_USB_Serial-if00-port0
+    device: /dev/serial/by-id/usb-<VENDOR>_<PRODUCT>-if00-port0
     allowedDevices: []
     esptool: esptool
     python: python3
