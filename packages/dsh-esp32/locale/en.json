@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "ESP32 tools",
+    "description": "Read-only chip info, bounded serial monitor, reset, and owner-gated flash for an ESP32 over an owner-configured serial device, without sandbox approval prompts.",
+    "detail": "docs/DETAIL.md"
+  }
+}
