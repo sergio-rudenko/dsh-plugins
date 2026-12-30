@@ -5,8 +5,8 @@
     "ru": "Плагины DSH от sa100"
   },
   "description": {
-    "en": "Host bundles for hardware and repository work: J-Link flashing and RTT capture.",
-    "ru": "Host-бандлы для работы с железом и репозиториями: прошивка J-Link и захват RTT."
+    "en": "Host bundles for hardware and repository work: J-Link flashing and RTT capture, ESP32 chip info and serial monitor.",
+    "ru": "Host-бандлы для работы с железом и репозиториями: прошивка J-Link и захват RTT, идентификация ESP32 и монитор UART."
   },
   "metadata": {
     "categories": {
@@ -62,6 +62,47 @@
           },
           "engines": {
             "dsh": ">=0.2.0"
+          }
+        }
+      ]
+    },
+    {
+      "name": "@sa100/dsh-esp32",
+      "title": {
+        "en": "ESP32 Tools",
+        "ru": "Инструменты ESP32"
+      },
+      "description": {
+        "en": "Read-only ESP32 chip information and bounded UART monitoring via the owner-configured serial device (no flash or reset tools).",
+        "ru": "Чтение информации о чипе ESP32 и ограниченный по времени монитор UART через заданное владельцем устройство (без инструментов прошивки и сброса)."
+      },
+      "icon": "icons/dsh-esp32.svg",
+      "author": "sa100",
+      "homepage": "https://github.com/sergio-rudenko/dsh-plugins/tree/main/packages/dsh-esp32",
+      "repository": {
+        "url": "https://github.com/sergio-rudenko/dsh-plugins",
+        "directory": "packages/dsh-esp32"
+      },
+      "metadata": {
+        "category": "embedded",
+        "keywords": [
+          "esp32",
+          "esp32-p4",
+          "esptool",
+          "serial",
+          "uart",
+          "embedded"
+        ]
+      },
+      "versions": [
+        {
+          "version": "0.1.0",
+          "publishTimestamp": 1798626350,
+          "source": {
+            "type": "npm"
+          },
+          "engines": {
+            "dsh": "^0.3.0-rc.5"
           }
         }
       ]
