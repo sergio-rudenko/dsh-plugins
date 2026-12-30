@@ -1,7 +1,7 @@
 # @sa100/dsh-esp32
 
 A [DeepSeek Harness](https://github.com/deepseek-ai/dsh) Host bundle with two
-model tools for an owner-configured ESP32 serial device:
+model tools for an explicitly selected ESP32 serial device:
 
 - `esp32_chip_info` — chip and flash identity via `esptool`, MAC always redacted;
 - `esp32_monitor` — bounded-time serial console capture (isolated Python helper).
@@ -52,38 +52,20 @@ npm; do not use an unpinned `@sa100/dsh-esp32` spec.
 
 ## Configuration
 
-After install, set the bundle row config (row `id: esp32-tools`) as an override
-in the profile patch `~/.dsh/profiles/web/cordis.patch.yml`, or via the Plugins
-page settings for that row; then restart `dsh web` so the row recomposes:
+No device allowlist, global device setting, or hand-written
+`cordis.patch.yml` entry is required. Executable names and output limits have
+safe package defaults; the exact device is always passed to the tool call.
+Project-specific device and monitor settings belong in the owner's
+`AGENTS.local.md` and are passed directly as tool arguments.
 
-```yaml
-- id: esp32-tools
-  name: '@sa100/dsh-esp32'
-  config:
-    device: /dev/serial/by-id/usb-<VENDOR>_<PRODUCT>-if00-port0
-    allowedDevices: []
-    esptool: esptool
-    python: python3
-    flock: flock
-    baud: 115200
-    monitorMaxBytes: 65536
-    maxOutputBytes: 65536
-    chip: esp32p4
-    lockDir: /tmp
+`device` is **not** a bundle setting: provide it explicitly as an argument to
+every `esp32_chip_info` and `esp32_monitor` call. No device is discovered or
+selected automatically, and no `cordis.patch.yml` device configuration is
+needed. Example:
+
+```text
+esp32_monitor(device="/dev/serial/by-id/<owner-configured-device>", baud=<owner-configured-baud>, durationMs=<owner-configured-durationMs>)
 ```
-
-| Field | Default | Meaning |
-| --- | --- | --- |
-| `device` | none | Primary allowed device path (**required**). |
-| `allowedDevices` | `[]` | Additional allowed device paths; the model may only choose among these. |
-| `esptool` | `esptool` | esptool executable: absolute path or bare command name. |
-| `python` | `python3` | Python 3 executable (must have `pyserial`). |
-| `flock` | `flock` | flock executable: absolute path or bare command name. |
-| `baud` | `115200` | Serial console baud. |
-| `monitorMaxBytes` | `65536` | Cap on captured monitor bytes (256–10485760). |
-| `maxOutputBytes` | `65536` | Bounded accumulation cap for any child output (256–10485760). |
-| `chip` | none | Optional `--chip` override (e.g. `esp32p4`); unset for auto-detect. |
-| `lockDir` | `/tmp` | Directory for cross-process lock files (absolute). |
 
 ### Choosing a stable device name
 
@@ -94,9 +76,12 @@ page settings for that row; then restart `dsh web` so the row recomposes:
 - Do not use a bare `/dev/ttyUSB*`: its number changes on reconnect. The plugin
   never auto-substitutes `ttyUSB*` and never probes arbitrary devices.
 
-`device` must be an absolute path under `/dev`, resolve (canonically) to a
-serial TTY node under `/dev` (`ttyUSB*`, `ttyACM*`, `ttyS*`, `ttyAMA*`), and be
-in the owner allowlist. A disconnected or renumbered device is refused.
+The required `device` argument must be an absolute path under `/dev`, resolve
+(canonically) to a serial TTY node under `/dev` (`ttyUSB*`, `ttyACM*`, `ttyS*`,
+`ttyAMA*`). A missing, invalid, disconnected, or renumbered path is refused.
+Prefer a stable `/dev/serial/by-id/…` name; use `/dev/serial/by-path/…` only
+when appropriate for the local bench. The exact path comes from the project’s
+owner-maintained `AGENTS.local.md`, not discovery.
 
 ## Tools
 
@@ -117,9 +102,10 @@ the session workspace cannot shadow `pyserial`. Output is tail-capped and
 
 ## Security model
 
-- **Device allowlist + canonical path.** The model can only pick from
-  `config.device`/`config.allowedDevices`; the resolved path must be under
-  `/dev` (canonically), be a serial TTY, and match the allowlist.
+- **Explicit device + canonical path.** Every hardware call must provide its
+  `device` argument. The resolved path must remain under `/dev` and be a serial
+  TTY. There is no allowlist, global device default, or automatic selection;
+  project-specific values are supplied by the user from local configuration.
 - **Cross-process lock (flock).** Every child is wrapped in
   `flock -F -n -x -E 66 <lockfile>`, so the lock is held by the process
   performing the operation and released by the kernel when it exits (normal,
@@ -141,9 +127,10 @@ node --check index.js
 node --test test/esp32.test.mjs
 ```
 
-16 tests, hardware-independent where possible: device allowlist/alias/canonical
+18 tests, hardware-independent where possible: explicit device/alias/canonical
 path via injected `realpath`/`stat` fixtures, flock contention (8 parallel
-processes → exactly one grant) and holder-crash release, strict mock `esptool`
+processes → exactly one grant), independent locks for different devices,
+timeout/abort release and holder-crash release, strict mock `esptool`
 argv validity + MAC redaction across stdout/stderr, `maxOutputBytes`/`monitorMaxBytes`
 validation, monitor isolated env (`-I`, no `PYTHONPATH` leak) and output cap, and
 manifest groundwork. Two tests use real `pyserial`; they skip cleanly when

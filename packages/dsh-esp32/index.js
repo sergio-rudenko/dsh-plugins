@@ -8,20 +8,13 @@ import path from 'node:path'
 export const inject = ['tools', 'workingDirectory']
 
 const DEFAULTS = {
-  // Owner-configured allowed device paths. The model may only pick one of these.
-  device: undefined,
-  allowedDevices: [],
   // Trusted executables: absolute path or bare command name resolved via Host PATH.
   esptool: 'esptool',
   python: 'python3',
   flock: 'flock',
-  // Serial monitor defaults.
-  baud: 115200,
   monitorMaxBytes: 65536,
   // Bounded accumulation cap for any child-process output.
   maxOutputBytes: 65536,
-  // Optional --chip override (e.g. 'esp32p4'); unset for auto-detect.
-  chip: undefined,
   // Directory for cross-process lock files (must be absolute); default is /tmp.
   lockDir: undefined,
 }
@@ -43,7 +36,7 @@ const OUTPUT_SCHEMA = {
 const DEVICE_PARAMETER = {
   type: 'string',
   description:
-    'Serial device to use. Must be one of the owner-configured devices; omit to use the bundle config default.',
+    'Required serial device path from the project owner’s local hardware configuration. No automatic device selection.',
 }
 
 function argError(message) {
@@ -97,21 +90,12 @@ export function redact(text) {
     .replace(MAC_PATTERN, '<redacted>')
 }
 
-// ---- device resolution (allowlist + canonical path + serial-TTY type) ----
+// ---- device resolution (explicit argument + canonical path + serial-TTY type) ----
 
 const SERIAL_TTY_NAME = /^tty(?:USB|ACM|S|AMA)[0-9]+$/
 
 export function isSerialTtyName(name) {
   return SERIAL_TTY_NAME.test(name)
-}
-
-function configuredDevices(config) {
-  const list = []
-  if (config.device !== undefined && String(config.device) !== '') list.push(String(config.device))
-  for (const item of Array.isArray(config.allowedDevices) ? config.allowedDevices : []) {
-    if (item !== undefined && String(item) !== '') list.push(String(item))
-  }
-  return [...new Set(list)]
 }
 
 async function realDevicePath(device, deps) {
@@ -138,32 +122,14 @@ async function realDevicePath(device, deps) {
   return real
 }
 
-export async function resolveDevice(args, config, deps = {}) {
+export async function resolveDevice(args, deps = {}) {
   const realpathFn = deps.realpath ?? realpath
   const statFn = deps.stat ?? stat
   const io = { realpath: realpathFn, stat: statFn }
-
-  const allowed = configuredDevices(config)
-  if (allowed.length === 0) {
-    throw argError('no device configured: the owner must set config.device or config.allowedDevices')
+  if (typeof args?.device !== 'string' || args.device.trim() === '') {
+    throw argError('device is required; pass the exact device from the project local hardware configuration')
   }
-  const chosen = args.device !== undefined ? String(args.device) : String(config.device ?? '')
-  if (chosen === '' || chosen === 'undefined') {
-    throw argError('device not configured: the owner must set config.device')
-  }
-  const real = await realDevicePath(chosen, io)
-  const allowedReal = []
-  for (const candidate of allowed) {
-    try {
-      allowedReal.push(await realpathFn(candidate))
-    } catch {
-      allowedReal.push(candidate)
-    }
-  }
-  if (!allowedReal.includes(real)) {
-    throw argError(`device is not in the owner-configured allowlist: ${chosen}`)
-  }
-  return real
+  return realDevicePath(args.device, io)
 }
 
 // ---- cross-process lock (flock, kernel-released, no stale state) ----
@@ -313,23 +279,14 @@ export function runProcess(file, args, { cwd, env, timeoutMs = 60000, signal, ma
 
 // ---- esptool (v5 dashed subcommands, flock-wrapped) ----
 
-function esptoolSubcommand(subArgs, config) {
-  const argv = []
-  if (config.chip !== undefined && String(config.chip) !== '') {
-    const chip = String(config.chip)
-    if (!/^[A-Za-z0-9_.-]+$/.test(chip)) {
-      throw argError('config.chip must contain only letters, digits, dot, dash or underscore')
-    }
-    argv.push('--chip', chip)
-  }
-  argv.push(...subArgs)
-  return argv
+function esptoolSubcommand(subArgs) {
+  return [...subArgs]
 }
 
 async function runEsptool(config, device, subArgs, { timeoutMs = 30000, signal, cwd } = {}) {
   const executable = await resolveExecutable(config.esptool, 'esptool')
   const flock = await resolveExecutable(config.flock, 'flock')
-  const argv = ['--port', device, ...esptoolSubcommand(subArgs, config)]
+  const argv = ['--port', device, ...esptoolSubcommand(subArgs)]
   const lockfile = await lockfileFor(device, lockDirOf(config))
   return runProcess(flock, flockWrapArgv(lockfile, [executable, ...argv]), {
     cwd,
@@ -450,8 +407,8 @@ function durationOf(args) {
   return value
 }
 
-function baudOf(args, config) {
-  const value = Number(args.baud ?? config.baud ?? 115200)
+function baudOf(args) {
+  const value = Number(args.baud ?? 115200)
   if (!Number.isInteger(value) || value < 300 || value > 4000000) {
     throw argError('baud must be an integer between 300 and 4000000')
   }
@@ -593,10 +550,10 @@ export function chipInfoTool(ctx, config) {
     name: 'esp32_chip_info',
     description:
       'Read chip and flash identity from an owner-configured ESP32 serial device via esptool. No flash or eFuse write; the MAC address is always redacted. Note: identifying the chip resets the MCU into the bootloader stub, so this is not read-only with respect to the running application.',
-    parameters: { type: 'object', additionalProperties: false, properties: { device: DEVICE_PARAMETER } },
+    parameters: { type: 'object', additionalProperties: false, properties: { device: DEVICE_PARAMETER }, required: ['device'] },
     output: { schema: OUTPUT_SCHEMA, render: renderOutput },
     async execute(args, exec) {
-      const device = await resolveDevice(args, config)
+      const device = await resolveDevice(args)
       const cwd = await cwdOf(ctx, exec)
       return runInTempDir((dir) => runChipInfo(config, device, { signal: exec.signal, cwd: dir }))
     },
@@ -616,12 +573,13 @@ export function monitorTool(ctx, config) {
         baud: { type: 'integer', description: 'Baud rate for the serial console (default 115200).' },
         durationMs: { type: 'integer', description: 'Capture window in ms (default 5000, max 60000).' },
       },
+      required: ['device'],
     },
     output: { schema: OUTPUT_SCHEMA, render: renderOutput },
     async execute(args, exec) {
-      const device = await resolveDevice(args, config)
+      const device = await resolveDevice(args)
       const durationMs = durationOf(args)
-      const baud = baudOf(args, config)
+      const baud = baudOf(args)
       const cwd = await cwdOf(ctx, exec)
       return runInTempDir((dir) => runMonitor(config, device, durationMs, baud, { signal: exec.signal, cwd: dir }))
     },

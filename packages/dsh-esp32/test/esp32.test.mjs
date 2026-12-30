@@ -82,7 +82,7 @@ function fakeRealpath(map) {
 const charDev = { isCharacterDevice: () => true, isFile: () => false, isDirectory: () => false }
 const regularFile = { isCharacterDevice: () => false, isFile: () => true, isDirectory: () => false }
 
-test('resolveDevice: allowlist, alias, canonical /dev, serial-TTY, disconnect', async () => {
+test('resolveDevice: explicit argument, alias, canonical /dev, serial-TTY, disconnect', async () => {
   const deps = {
     realpath: fakeRealpath({
       '/dev/ttyUSB0': '/dev/ttyUSB0',
@@ -93,39 +93,34 @@ test('resolveDevice: allowlist, alias, canonical /dev, serial-TTY, disconnect', 
     stat: async () => charDev,
   }
 
-  // positive with a by-id alias in the allowlist
-  assert.equal(await resolveDevice({}, { device: '/dev/serial/by-id/foo', allowedDevices: [] }, deps), '/dev/ttyUSB0')
-  // the chosen alias resolves to the same canonical path
-  assert.equal(await resolveDevice({ device: '/dev/ttyUSB0' }, { device: '/dev/serial/by-id/foo' }, deps), '/dev/ttyUSB0')
-
-  // allowlist rejection (chosen canonical not in allowlist)
-  await assert.rejects(
-    () => resolveDevice({ device: '/dev/ttyUSB0' }, { device: '/dev/null' }, deps),
-    /not in the owner-configured allowlist/,
-  )
+  // The explicit argument is canonicalized; no bundle config is required.
+  assert.equal(await resolveDevice({ device: '/dev/serial/by-id/foo' }, deps), '/dev/ttyUSB0')
+  assert.equal(await resolveDevice({ device: '/dev/ttyUSB0' }, deps), '/dev/ttyUSB0')
+  await assert.rejects(() => resolveDevice({}, deps), /device is required/)
+  await assert.rejects(() => resolveDevice({ device: '' }, deps), /device is required/)
   // canonical path outside /dev
   await assert.rejects(
-    () => resolveDevice({ device: '/dev/evil' }, { device: '/dev/evil' }, deps),
+    () => resolveDevice({ device: '/dev/evil' }, deps),
     /resolves outside \/dev/,
   )
   // disconnected / missing
   await assert.rejects(
-    () => resolveDevice({}, { device: '/dev/ttyUSB9' }, deps),
+    () => resolveDevice({ device: '/dev/ttyUSB9' }, deps),
     /not found or disconnected/,
   )
   // non-serial char device
   await assert.rejects(
-    () => resolveDevice({}, { device: '/dev/null' }, deps),
+    () => resolveDevice({ device: '/dev/null' }, deps),
     /not a serial TTY/,
   )
   // not a character device
   await assert.rejects(
-    () => resolveDevice({}, { device: '/dev/ttyUSB0' }, { ...deps, stat: async () => regularFile }),
+    () => resolveDevice({ device: '/dev/ttyUSB0' }, { ...deps, stat: async () => regularFile }),
     /not a character device/,
   )
   // not a /dev path at all
   await assert.rejects(
-    () => resolveDevice({ device: '/etc/passwd' }, { device: '/etc/passwd' }, deps),
+    () => resolveDevice({ device: '/etc/passwd' }, deps),
     /must be an absolute path under \/dev/,
   )
 })
@@ -154,6 +149,44 @@ test('flock lock grants exactly one under 8-way contention', async () => {
   assert.equal(busy, 7)
   // the lock file must persist (never removed)
   await assert.doesNotReject(() => readFile(lockfile))
+  await rm(dir, { recursive: true, force: true })
+})
+
+test('different canonical devices can hold independent locks concurrently', async () => {
+  const dir = await makeTemp()
+  const first = lockPathFor('/dev/ttyUSB0', dir)
+  const second = lockPathFor('/dev/ttyUSB1', dir)
+  assert.notEqual(first, second)
+  const results = await Promise.all([
+    runProcess('flock', flockWrapArgv(first, ['sleep', '0.2']), { cwd: dir, timeoutMs: 2000 }),
+    runProcess('flock', flockWrapArgv(second, ['sleep', '0.2']), { cwd: dir, timeoutMs: 2000 }),
+  ])
+  assert.deepEqual(results.map(({ code }) => code), [0, 0])
+  await rm(dir, { recursive: true, force: true })
+})
+
+test('flock lock is released after timeout and abort', async () => {
+  const dir = await makeTemp()
+  const timeoutLock = lockPathFor('/dev/timeout-device', dir)
+  const timedOut = await runProcess('flock', flockWrapArgv(timeoutLock, ['sleep', '5']), {
+    cwd: dir,
+    timeoutMs: 100,
+  })
+  assert.equal(timedOut.timedOut, true)
+  assert.equal((await runProcess('flock', flockWrapArgv(timeoutLock, ['true']), { cwd: dir, timeoutMs: 2000 })).code, 0)
+
+  const abortLock = lockPathFor('/dev/abort-device', dir)
+  const controller = new AbortController()
+  const abortedPromise = runProcess('flock', flockWrapArgv(abortLock, ['sleep', '5']), {
+    cwd: dir,
+    timeoutMs: 2000,
+    signal: controller.signal,
+  })
+  await sleep(100)
+  controller.abort()
+  const aborted = await abortedPromise
+  assert.equal(aborted.aborted, true)
+  assert.equal((await runProcess('flock', flockWrapArgv(abortLock, ['true']), { cwd: dir, timeoutMs: 2000 })).code, 0)
   await rm(dir, { recursive: true, force: true })
 })
 
@@ -218,12 +251,16 @@ test('outputByteLimit is validated', async () => {
 
 // ---- apply registers only chip-info + monitor (no flash/reset) ----
 
-test('apply registers only esp32_chip_info and esp32_monitor', () => {
-  const names = []
-  const ctx = { tools: { register: (tool) => { names.push(tool.name); return () => {} } } }
-  const dispose = apply(ctx, { device: '/dev/ttyUSB0' })
+test('apply registers only tools with required explicit device and no bundle default', () => {
+  const tools = []
+  const ctx = { tools: { register: (tool) => { tools.push(tool); return () => {} } } }
+  const dispose = apply(ctx)
   dispose()
-  assert.deepEqual(names.slice().sort(), ['esp32_chip_info', 'esp32_monitor'])
+  assert.deepEqual(tools.map(({ name }) => name).sort(), ['esp32_chip_info', 'esp32_monitor'])
+  for (const tool of tools) {
+    assert.deepEqual(tool.parameters.required, ['device'])
+    assert.equal(tool.parameters.properties.device.type, 'string')
+  }
 })
 
 // ---- flash-manifest groundwork (E1.02, not wired to any tool) ----

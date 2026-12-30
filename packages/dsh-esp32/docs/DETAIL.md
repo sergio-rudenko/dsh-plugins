@@ -1,6 +1,6 @@
 # ESP32 tools
 
-Host tools for an owner-configured ESP32 serial device. They run `esptool` 5.x
+Host tools for an explicitly selected ESP32 serial device. They run `esptool` 5.x
 (dashed subcommands) and a fixed, isolated Python helper directly on the DSH
 Host, so the DSH bash sandbox — which denies opening `/dev/ttyUSB*` — and its
 one-shot approval prompt are not involved.
@@ -25,24 +25,24 @@ Output is tail-capped and not secret-redacted.
 
 ## Configuration
 
-```yaml
-- id: esp32-tools
-  name: '@sa100/dsh-esp32'
-  config:
-    device: /dev/serial/by-id/usb-<VENDOR>_<PRODUCT>-if00-port0
-```
+No bundle device setting, device allowlist, or hand-written
+`cordis.patch.yml` entry is required. Every tool call must explicitly pass the
+exact path recorded in the project owner’s `AGENTS.local.md`; no global default,
+discovery, or automatic selection exists. Prefer a stable
+`/dev/serial/by-id/…` path, falling back to `/dev/serial/by-path/…` when
+necessary. The path must resolve canonically to a serial TTY under `/dev`.
 
-Set `device` to a stable `/dev/serial/by-id/…` path (fallback `/dev/serial/by-path/…`);
-never a bare `/dev/ttyUSB*`. The model may only select devices from the owner
-allowlist, and every device must resolve canonically to a serial TTY under
-`/dev`.
+```text
+esp32_chip_info(device="/dev/serial/by-id/<owner-configured-device>")
+esp32_monitor(device="/dev/serial/by-id/<owner-configured-device>", baud=<owner-configured-baud>, durationMs=<owner-configured-durationMs>)
+```
 
 ## Security
 
-- Device allowlist + canonical `/dev` path + serial-TTY type check.
+- Explicit required `device` argument + canonical `/dev` path + serial-TTY type check.
 - Cross-process lock via `flock -F -n -x` (kernel-released, no stale state, no
   lock-file deletion); BUSY on contention; fail-closed on disconnect.
-- No shell string, no arbitrary argv, no arbitrary device.
+- No shell string or arbitrary argv; the device is not automatically selected.
 - Trusted executables; children run in a temp cwd with a minimal env (no
   `PYTHONPATH`); monitor uses `python3 -I`.
 - Bounded output accumulation; esptool diagnostics MAC-redacted.
